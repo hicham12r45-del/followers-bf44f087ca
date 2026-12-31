@@ -1,0 +1,352 @@
+name: phone
+
+on:
+  workflow_dispatch:
+    inputs:
+      nonce:
+        required: true
+      minutes:
+        default: "240"
+      android:
+        default: "35"
+
+permissions:
+  contents: write
+
+env:
+  NONCE: ${{ inputs.nonce }}
+  MINUTES: ${{ inputs.minutes }}
+  ANDROID_API: ${{ inputs.android }}
+  REPO: ${{ github.repository }}
+  GH_TOKEN: ${{ github.token }}
+  PHONES_TOTAL: "10"
+
+jobs:
+
+  phone:
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    strategy:
+      fail-fast: false
+      matrix:
+        idx: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Install Android SDK
+        run: |
+          set -e
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq wget unzip
+          mkdir -p "$HOME/android-sdk/cmdline-tools"
+          cd "$HOME/android-sdk/cmdline-tools"
+          wget -q https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip -O tools.zip
+          unzip -q tools.zip
+          mv cmdline-tools latest
+          export ANDROID_HOME="$HOME/android-sdk"
+          export PATH="$ANDROID_HOME/cmdline-tools/latest/bin:$ANDROID_HOME/platform-tools:$ANDROID_HOME/emulator:$PATH"
+          yes | sdkmanager --licenses > /dev/null
+          sdkmanager "platform-tools" "emulator" \
+            "system-images;android-${ANDROID_API};google_apis_playstore;x86_64" > /dev/null
+          echo "ANDROID_HOME=$ANDROID_HOME" >> "$GITHUB_ENV"
+          echo "$ANDROID_HOME/cmdline-tools/latest/bin" >> "$GITHUB_PATH"
+          echo "$ANDROID_HOME/platform-tools" >> "$GITHUB_PATH"
+          echo "$ANDROID_HOME/emulator" >> "$GITHUB_PATH"
+
+      - name: Enable KVM
+        run: |
+          ls -la /dev/kvm || true
+          sudo chmod 666 /dev/kvm || true
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
+            | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+
+      - name: Create AVD
+        run: |
+          echo "no" | avdmanager create avd -n phone \
+            -k "system-images;android-${ANDROID_API};google_apis_playstore;x86_64" \
+            -d pixel_5
+
+      - name: Start emulator
+        run: |
+          nohup emulator -avd phone -no-window -no-audio -no-boot-anim \
+            -gpu swiftshader_indirect -no-snapshot \
+            -memory 4096 -cores 2 -accel on > /tmp/emulator.log 2>&1 &
+          adb wait-for-device
+          for i in $(seq 1 150); do
+            b=$(adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')
+            [ "$b" = "1" ] && break
+            sleep 3
+          done
+          adb shell settings put global stay_on_while_plugged_in 3
+          adb shell input keyevent 224 || true
+
+      - name: Download scrcpy-server
+        run: |
+          wget -q https://github.com/Genymobile/scrcpy/releases/download/v3.3.4/scrcpy-server-v3.3.4 \
+            -O /tmp/scrcpy-server.jar
+          adb push /tmp/scrcpy-server.jar /data/local/tmp/scrcpy-server.jar
+
+      - name: Read config
+        run: |
+          test -f config.json
+          INSTAGRAM_URL=$(python3 -c "import json;print(json.load(open('config.json'))['instagram_url'])")
+          echo "INSTAGRAM_URL=$INSTAGRAM_URL" >> "$GITHUB_ENV"
+
+      - name: Start phone server
+        run: |
+          nohup python3 scripts/phone_server.py > /tmp/server.log 2>&1 &
+          sleep 2
+          curl -sf http://127.0.0.1:8080/api/health || (cat /tmp/server.log && exit 1)
+
+      - name: Start cloudflared tunnel
+        run: |
+          wget -q https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 \
+            -O /tmp/cloudflared
+          chmod +x /tmp/cloudflared
+          nohup /tmp/cloudflared tunnel --url http://127.0.0.1:8080 --no-autoupdate \
+            > /tmp/tunnel.log 2>&1 &
+          URL=""
+          for i in $(seq 1 30); do
+            URL=$(grep -oE 'https://[a-z0-9-]+\.trycloudflare\.com' /tmp/tunnel.log | head -1 || true)
+            [ -n "$URL" ] && break
+            sleep 2
+          done
+          [ -n "$URL" ] || (cat /tmp/tunnel.log && exit 1)
+          echo "PHONE_URL=${URL}?wc=1" >> "$GITHUB_ENV"
+
+      - name: Publish phone URL
+        env:
+          MATRIX_IDX: ${{ matrix.idx }}
+        run: |
+          python3 - <<'PY'
+          import os, json, subprocess, tempfile, time, random
+
+          def push(path, content, msg):
+              repo  = os.environ["REPO"]
+              token = os.environ["GH_TOKEN"]
+              for attempt in range(10):
+                  d = tempfile.mkdtemp()
+                  try:
+                      subprocess.run(["git", "init", "-q"], cwd=d, check=True)
+                      subprocess.run(["git", "remote", "add", "origin",
+                          f"https://x-access-token:{token}@github.com/{repo}.git"],
+                          cwd=d, check=True)
+                      r = subprocess.run(["git", "fetch", "-q", "origin", "phone-status"],
+                          cwd=d, capture_output=True)
+                      if r.returncode == 0:
+                          subprocess.run(["git", "checkout", "-q", "-B", "phone-status"], cwd=d, check=True)
+                          subprocess.run(["git", "reset", "--hard", "origin/phone-status"], cwd=d, check=True)
+                      else:
+                          subprocess.run(["git", "checkout", "-q", "-b", "phone-status"], cwd=d, check=True)
+                      full = os.path.join(d, path)
+                      os.makedirs(os.path.dirname(full), exist_ok=True)
+                      open(full, "w").write(content)
+                      subprocess.run(["git", "add", "-A"], cwd=d, check=True)
+                      subprocess.run(["git", "-c", "user.name=bot",
+                          "-c", "user.email=bot@users.noreply.github.com",
+                          "commit", "-q", "-m", msg], cwd=d, check=True)
+                      p = subprocess.run(["git", "push", "-q", "origin", "phone-status"],
+                          cwd=d, capture_output=True)
+                      if p.returncode == 0:
+                          return True
+                  except subprocess.CalledProcessError:
+                      pass
+                  time.sleep(random.uniform(1, 8))
+              return False
+
+          payload = json.dumps({
+              "url":     os.environ["PHONE_URL"],
+              "nonce":   os.environ["NONCE"],
+              "idx":     int(os.environ["MATRIX_IDX"]),
+              "run_id":  os.environ["GITHUB_RUN_ID"],
+              "online":  True,
+          })
+          ok = push(f"phones/{os.environ['MATRIX_IDX']}.json", payload,
+                    f"phone {os.environ['MATRIX_IDX']} ready")
+          print("published" if ok else "FAILED")
+          if not ok:
+              raise SystemExit(1)
+          PY
+
+      - name: Keep alive
+        run: |
+          END=$(( $(date +%s) + $MINUTES * 60 ))
+          while [ "$(date +%s)" -lt "$END" ]; do
+            sleep 30
+            pgrep -f phone_server.py >/dev/null || { echo "phone_server died"; exit 1; }
+          done
+
+  dashboard:
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Read config
+        run: |
+          test -f config.json
+          INSTAGRAM_URL=$(python3 -c "import json;print(json.load(open('config.json'))['instagram_url'])")
+          echo "INSTAGRAM_URL=$INSTAGRAM_URL" >> "$GITHUB_ENV"
+
+      - name: Wait for first phone
+        run: |
+          python3 - <<'PY'
+          import os, json, subprocess, tempfile, time
+
+          repo  = os.environ["REPO"]
+          token = os.environ["GH_TOKEN"]
+          total = int(os.environ.get("PHONES_TOTAL", "10"))
+          phones = []
+          for attempt in range(120):
+              d = tempfile.mkdtemp()
+              subprocess.run(["git", "init", "-q"], cwd=d)
+              subprocess.run(["git", "remote", "add", "origin",
+                  f"https://x-access-token:{token}@github.com/{repo}.git"], cwd=d)
+              f = subprocess.run(["git", "fetch", "-q", "origin", "phone-status"],
+                  cwd=d, capture_output=True)
+              if f.returncode == 0:
+                  subprocess.run(["git", "checkout", "-q", "-B", "phone-status"], cwd=d)
+                  subprocess.run(["git", "reset", "--hard", "origin/phone-status"], cwd=d)
+                  phones = []
+                  for i in range(1, total + 1):
+                      p = os.path.join(d, "phones", f"{i}.json")
+                      if os.path.exists(p):
+                          try:
+                              phones.append(json.load(open(p)))
+                          except Exception:
+                              pass
+                  phones.sort(key=lambda x: x.get("idx", 0))
+                  print(f"have {len(phones)}/{total} phones")
+                  if len(phones) >= 1:
+                      break
+              time.sleep(10)
+
+          json.dump(phones, open("/tmp/phones.json", "w"))
+          print(f"starting dashboard with {len(phones)} phones")
+          PY
+
+      - name: Start dashboard server
+        run: |
+          export PHONES_JSON=/tmp/phones.json
+          export NONCE="$NONCE"
+          nohup python3 scripts/dashboard_server.py > /tmp/dashboard.log 2>&1 &
+          sleep 2
+          curl -sf http://127.0.0.1:8080/api/status || (cat /tmp/dashboard.log && exit 1)
+
+      - name: Start dashboard tunnel
+        run: |
+          wget -q https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 \
+            -O /tmp/cloudflared
+          chmod +x /tmp/cloudflared
+          nohup /tmp/cloudflared tunnel --url http://127.0.0.1:8080 --no-autoupdate \
+            > /tmp/tunnel.log 2>&1 &
+          URL=""
+          for i in $(seq 1 30); do
+            URL=$(grep -oE 'https://[a-z0-9-]+\.trycloudflare\.com' /tmp/tunnel.log | head -1 || true)
+            [ -n "$URL" ] && break
+            sleep 2
+          done
+          [ -n "$URL" ] || (cat /tmp/tunnel.log && exit 1)
+          echo "DASHBOARD_URL=$URL" >> "$GITHUB_ENV"
+
+      - name: Publish dashboard
+        run: |
+          python3 - <<'PY'
+          import os, json, subprocess, tempfile, time, random, datetime
+
+          def push(path, content, msg):
+              repo  = os.environ["REPO"]
+              token = os.environ["GH_TOKEN"]
+              for attempt in range(10):
+                  d = tempfile.mkdtemp()
+                  try:
+                      subprocess.run(["git", "init", "-q"], cwd=d, check=True)
+                      subprocess.run(["git", "remote", "add", "origin",
+                          f"https://x-access-token:{token}@github.com/{repo}.git"],
+                          cwd=d, check=True)
+                      r = subprocess.run(["git", "fetch", "-q", "origin", "phone-status"],
+                          cwd=d, capture_output=True)
+                      if r.returncode == 0:
+                          subprocess.run(["git", "checkout", "-q", "-B", "phone-status"], cwd=d, check=True)
+                          subprocess.run(["git", "reset", "--hard", "origin/phone-status"], cwd=d, check=True)
+                      else:
+                          subprocess.run(["git", "checkout", "-q", "-b", "phone-status"], cwd=d, check=True)
+                      full = os.path.join(d, path)
+                      os.makedirs(os.path.dirname(full), exist_ok=True)
+                      open(full, "w").write(content)
+                      subprocess.run(["git", "add", "-A"], cwd=d, check=True)
+                      subprocess.run(["git", "-c", "user.name=bot",
+                          "-c", "user.email=bot@users.noreply.github.com",
+                          "commit", "-q", "-m", msg], cwd=d, check=True)
+                      p = subprocess.run(["git", "push", "-q", "origin", "phone-status"],
+                          cwd=d, capture_output=True)
+                      if p.returncode == 0:
+                          return True
+                  except subprocess.CalledProcessError:
+                      pass
+                  time.sleep(random.uniform(1, 8))
+              return False
+
+          payload = json.dumps({
+              "dashboard_url":  os.environ["DASHBOARD_URL"],
+              "nonce":          os.environ["NONCE"],
+              "instagram_url":  os.environ["INSTAGRAM_URL"],
+              "android_version": int(os.environ["ANDROID_API"]),
+              "run_id":         os.environ["GITHUB_RUN_ID"],
+              "created_at":     datetime.datetime.utcnow().isoformat() + "Z",
+          })
+          ok = push("status.json", payload, "dashboard ready")
+          print("published" if ok else "FAILED")
+          if not ok:
+              raise SystemExit(1)
+          PY
+
+      - name: Start phones refresher
+        run: |
+          cat > /tmp/refresh_phones.py <<'PY'
+          import os, json, subprocess, tempfile, time
+          repo  = os.environ["REPO"]
+          token = os.environ["GH_TOKEN"]
+          total = int(os.environ.get("PHONES_TOTAL", "10"))
+          while True:
+              d = tempfile.mkdtemp()
+              subprocess.run(["git", "init", "-q"], cwd=d)
+              subprocess.run(["git", "remote", "add", "origin",
+                  f"https://x-access-token:{token}@github.com/{repo}.git"], cwd=d)
+              r = subprocess.run(["git", "fetch", "-q", "origin", "phone-status"],
+                  cwd=d, capture_output=True)
+              if r.returncode == 0:
+                  subprocess.run(["git", "checkout", "-q", "-B", "phone-status"], cwd=d)
+                  subprocess.run(["git", "reset", "--hard", "origin/phone-status"], cwd=d)
+                  phones = []
+                  for i in range(1, total + 1):
+                      p = os.path.join(d, "phones", f"{i}.json")
+                      if os.path.exists(p):
+                          try:
+                              phones.append(json.load(open(p)))
+                          except Exception:
+                              pass
+                  phones.sort(key=lambda x: x.get("idx", 0))
+                  try:
+                      tmp = "/tmp/phones.json.tmp"
+                      json.dump(phones, open(tmp, "w"))
+                      os.replace(tmp, "/tmp/phones.json")
+                  except Exception:
+                      pass
+              time.sleep(30)
+          PY
+          nohup python3 /tmp/refresh_phones.py > /tmp/refresher.log 2>&1 &
+
+      - name: Keep alive
+        run: |
+          END=$(( $(date +%s) + $MINUTES * 60 ))
+          while [ "$(date +%s)" -lt "$END" ]; do sleep 30; done
