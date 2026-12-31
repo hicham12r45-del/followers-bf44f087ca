@@ -1,0 +1,178 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>phone · viewer</title>
+<style>
+  *{box-sizing:border-box}
+  body{margin:0;background:#000;color:#eaeaea;font-family:system-ui,sans-serif;
+       height:100vh;display:flex;flex-direction:column;overflow:hidden}
+  #bar{background:#111;padding:8px 12px;font-size:12px;display:flex;
+       justify-content:space-between;align-items:center;border-bottom:1px solid #222}
+  #bar button{background:#222;color:#eaeaea;border:1px solid #333;border-radius:6px;
+              padding:4px 10px;font-size:12px;cursor:pointer;margin-left:4px}
+  #bar button:hover{background:#333}
+  #stage{flex:1;display:flex;align-items:center;justify-content:center;
+         background:#000;position:relative}
+  canvas{max-width:100%;max-height:100%;touch-action:none;user-select:none;
+         -webkit-user-select:none;cursor:pointer;display:block}
+  #err{position:absolute;top:50%;left:50%;transform:translate(-50%,-50%);
+       color:#f87171;font-size:13px;text-align:center;max-width:80%}
+  #hint{position:absolute;bottom:8px;right:8px;color:#666;font-size:11px}
+</style>
+</head>
+<body>
+<div id="bar">
+  <span id="info">connecting…</span>
+  <span>
+    <button onclick="sendKey('back')">◀ back</button>
+    <button onclick="sendKey('home')">⌂ home</button>
+    <button onclick="sendKey('recents')">▢ recents</button>
+    <button onclick="sendKey('power')">⏻ power</button>
+  </span>
+</div>
+<div id="stage">
+  <canvas id="c"></canvas>
+  <div id="err"></div>
+  <div id="hint">click / drag to touch</div>
+</div>
+
+<script>
+const canvas = document.getElementById('c');
+const ctx = canvas.getContext('2d', { alpha: false });
+const infoEl = document.getElementById('info');
+const errEl = document.getElementById('err');
+
+let ws, decoder;
+let cfgW = 0, cfgH = 0;
+let lastSeq = -1;
+
+function connect() {
+  const wsProto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+  ws = new WebSocket(wsProto + '//' + location.host + '/ws');
+  ws.binaryType = 'arraybuffer';
+
+  ws.onopen = () => {
+    infoEl.textContent = 'connected';
+    errEl.textContent = '';
+  };
+
+  ws.onmessage = (ev) => {
+    if (typeof ev.data === 'string' || ev.data instanceof Blob && ev.data.size < 512) {
+      try {
+        const txt = ev.data instanceof Blob ? null : ev.data;
+        if (txt) {
+          const msg = JSON.parse(txt);
+          if (msg.t === 'hello') {
+            cfgW = msg.w; cfgH = msg.h;
+            canvas.width = cfgW; canvas.height = cfgH;
+            initDecoder(msg.codec, cfgW, cfgH);
+            infoEl.textContent = `${msg.codec} · ${cfgW}×${cfgH} · ${msg.source}`;
+          }
+          return;
+        }
+      } catch (_) {}
+    }
+    if (ev.data instanceof ArrayBuffer) {
+      const buf = new Uint8Array(ev.data);
+      if (buf.length < 2) return;
+      const isKey = buf[0] === 1;
+      const payload = buf.subarray(1);
+      if (decoder && decoder.state === 'configured') {
+        try {
+          decoder.decode(new EncodedVideoChunk({
+            type: isKey ? 'key' : 'delta',
+            timestamp: performance.now() * 1000,
+            data: payload,
+          }));
+        } catch (e) {
+          console.warn('decode err', e);
+        }
+      }
+    }
+  };
+
+  ws.onclose = () => {
+    infoEl.textContent = 'disconnected — retry in 2s';
+    setTimeout(connect, 2000);
+  };
+  ws.onerror = () => {
+    errEl.textContent = 'websocket error';
+  };
+}
+
+function initDecoder(codec, w, h) {
+  if (decoder) {
+    try { decoder.close(); } catch (_) {}
+  }
+  decoder = new VideoDecoder({
+    output: (frame) => {
+      if (canvas.width !== frame.displayWidth || canvas.height !== frame.displayHeight) {
+        canvas.width = frame.displayWidth;
+        canvas.height = frame.displayHeight;
+      }
+      ctx.drawImage(frame, 0, 0, canvas.width, canvas.height);
+      frame.close();
+    },
+    error: (e) => {
+      console.warn('decoder error', e);
+    },
+  });
+  try {
+    decoder.configure({
+      codec,
+      optimizeForLatency: true,
+      avc: { format: 'annexb' },
+    });
+  } catch (e) {
+    try {
+      decoder.configure({ codec, optimizeForLatency: true });
+    } catch (e2) {
+      errEl.textContent = 'codec unsupported: ' + codec;
+    }
+  }
+}
+
+function sendTouch(action, ev) {
+  if (!ws || ws.readyState !== 1) return;
+  const rect = canvas.getBoundingClientRect();
+  const fx = Math.max(0, Math.min(1, (ev.clientX - rect.left) / rect.width));
+  const fy = Math.max(0, Math.min(1, (ev.clientY - rect.top) / rect.height));
+  const buf = new ArrayBuffer(9);
+  const dv = new DataView(buf);
+  dv.setUint8(0, action);
+  dv.setUint16(1, Math.round(fx * 65535));
+  dv.setUint16(3, Math.round(fy * 65535));
+  dv.setUint16(5, canvas.width);
+  dv.setUint16(7, canvas.height);
+  ws.send(buf);
+}
+
+let dragging = false;
+canvas.addEventListener('pointerdown', (ev) => {
+  canvas.setPointerCapture(ev.pointerId);
+  dragging = true;
+  sendTouch(0, ev);
+});
+canvas.addEventListener('pointermove', (ev) => {
+  if (!dragging) return;
+  sendTouch(2, ev);
+});
+canvas.addEventListener('pointerup', (ev) => {
+  dragging = false;
+  sendTouch(1, ev);
+});
+canvas.addEventListener('pointercancel', () => {
+  dragging = false;
+});
+
+function sendKey(name) {
+  if (!ws || ws.readyState !== 1) return;
+  ws.send(JSON.stringify({ t: 'key', name }));
+}
+
+connect();
+</script>
+</body>
+</html>
